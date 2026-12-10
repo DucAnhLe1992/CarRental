@@ -211,9 +211,12 @@ Operating it:
 
 - Set `WEBHOOK_SERVICE_URL` and `WEBHOOK_SERVICE_API_KEY` to send events. Without them, events
   wait in `outbox_events` and are sent once both are set.
-- This version needs migration 0008 (`outbox_events`). Run `npm run db:migrate` before deploying
-  it: started against a database without the table, the server refuses to start, so a deploy
-  fails and the previous version keeps serving.
+- This version needs migration 0008 (`outbox_events`). On Render, the start command is
+  `npm run db:migrate && npm start`, so each deploy applies pending migrations before the server
+  starts; elsewhere, run `npm run db:migrate` first. A server started against a database without
+  the table refuses to start, so such a deploy fails and the previous version keeps serving.
+  Since the previous version also serves while the new one migrates, a migration must keep it
+  working: add first, and remove only in a later release.
 - Events not yet accepted, and why:
 
   ```sql
