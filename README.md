@@ -1,6 +1,6 @@
 # Car Rental Full Stack App
 
-Full-stack car rental app with role-based auth, inventory-safe booking concurrency, Stripe Checkout payment flow, and webhook-driven booking confirmation.
+Full-stack car rental app with role-based auth, inventory-safe booking concurrency, Stripe Checkout payment flow, and webhook-driven booking confirmation. Every booking change is published as an event, through a transactional outbox, to a separate [webhook delivery service](https://github.com/DucAnhLe1992/webhook-delivery-service).
 
 Live demo: [https://drivenow-carrental.netlify.app/](https://drivenow-carrental.netlify.app/)
 
@@ -125,6 +125,8 @@ Backend .env:
 | TRUST_PROXY | No | Number of reverse proxies in front of the API, so rate limiting sees the real client IP (default 0) |
 | STRIPE_SECRET_KEY | Yes | Stripe secret/restricted test key |
 | STRIPE_WEBHOOK_SECRET | Yes (for webhook handling) | Stripe endpoint signing secret (whsec_...) |
+| WEBHOOK_SERVICE_URL | No | The webhook delivery service that booking events are sent to, such as `https://webhook-delivery.onrender.com`; `https` except on this machine. Unset: events are recorded but not sent |
+| WEBHOOK_SERVICE_API_KEY | With WEBHOOK_SERVICE_URL | The `carrental` producer's API key (`wds_...`) |
 
 Frontend .env:
 
@@ -160,6 +162,69 @@ Hardening:
 - Cancelling a confirmed booking issues a refund; progress is tracked in `refund_status` (none, pending, succeeded, failed — migration 0006).
 - A confirmed booking can be rescheduled only to a range with the same number of days, because the amount was already charged. To change the length, cancel for a refund and book again. Pending bookings must be paid before their dates can change.
 - Cars referenced by bookings cannot be deleted (409); mark them unavailable instead.
+
+## Booking Events
+
+Every change of a booking's status or dates is published as an event, which the
+[webhook delivery service](https://github.com/DucAnhLe1992/webhook-delivery-service) delivers as a
+signed webhook:
+
+| Event | Recorded when |
+|---|---|
+| `booking.created` | A booking is made and holds the car, awaiting payment. |
+| `booking.confirmed` | Stripe confirms the payment. |
+| `booking.cancelled` | The customer or an admin cancels; the checkout expires; a delayed payment fails; the payment page cannot be created; or a payment arrives after another booking took the dates. `reason` says which, and `booking.refundStatus` whether a refund is under way. |
+| `booking.rescheduled` | A paid booking moves to other dates. `previous` holds the old ones. |
+
+Each event is written to the `outbox_events` table in the same transaction as the change it
+reports, so an event exists exactly when the change committed: a booking that rolls back
+publishes nothing, and a committed change can't lose its event, even if the server stops right
+after. A relay in the backend process sends recorded events to the delivery service, with the
+event's id as the `Idempotency-Key`, and retries until it is accepted. See
+[ARCHITECTURE.md](ARCHITECTURE.md#booking-events-transactional-outbox).
+
+The webhook's `data`, for a booking cancelled by its customer after payment:
+
+```json
+{
+  "eventId": "9245c266-b957-46d4-9866-9956a0613a8f",
+  "sequence": 17,
+  "occurredAt": "2026-12-10T19:41:11.204Z",
+  "booking": {
+    "id": 42, "status": "cancelled", "refundStatus": "pending", "userId": 3, "carId": 7,
+    "startDate": "2026-12-20", "endDate": "2026-12-22", "totalPrice": "120.00", "currency": "usd"
+  },
+  "car": { "id": 7, "make": "Volvo", "model": "XC40", "year": 2024 },
+  "reason": "cancelled_by_customer"
+}
+```
+
+For a receiver:
+
+- **Delivery is at least once.** Drop repeats by the `webhook-id` header, or by `eventId`.
+- **Events can arrive out of order,** as when one is retried. `sequence` grows with each change
+  of a booking: keep the highest seen for each booking, and ignore lower ones. Each event carries
+  the whole booking, so applying the newest is enough.
+- **Customers appear by id only.** Names and emails never leave CarRental.
+
+Operating it:
+
+- Set `WEBHOOK_SERVICE_URL` and `WEBHOOK_SERVICE_API_KEY` to send events. Without them, events
+  wait in `outbox_events` and are sent once both are set.
+- This version needs migration 0008 (`outbox_events`). Run `npm run db:migrate` before deploying
+  it: started against a database without the table, the server refuses to start, so a deploy
+  fails and the previous version keeps serving.
+- Events not yet accepted, and why:
+
+  ```sql
+  SELECT id, event_type, booking_id, attempts, next_attempt_at, last_error
+  FROM outbox_events WHERE sent_at IS NULL ORDER BY id;
+  ```
+
+  `last_error` with `HTTP 401` means the API key is wrong or revoked. The relay keeps trying, at
+  most an hour apart, so once the key is fixed everything that waited is sent. On Render's free
+  plan the relay sleeps with the backend: an event it could not send by then waits for the next
+  request that wakes it.
 
 ## API Endpoints
 
@@ -254,8 +319,9 @@ Bookings list query params:
 This repository includes production-style safeguards for booking and payment handling:
 
 - Row-lock based booking conflict control
-- Multi-layer idempotency (application, Stripe API, webhook event)
+- Multi-layer idempotency (application, Stripe API, webhook event, event publishing)
 - Signed webhook verification with raw-body parsing
+- A transactional outbox for booking events, with a relay that retries until each is accepted
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for full details.
 
@@ -279,6 +345,8 @@ Important:
 - Backend integration tests live in `backend/tests/integration/`. They drive the real Express app over HTTP with supertest against a migrated Postgres database: auth cookies and role checks, rate limiting and security headers, overlap rejection, five simultaneous requests for the same dates (exactly one wins), Idempotency-Key replay and mismatch, signed Stripe webhooks (including redelivery and forged signatures), refund-once on cancel, same-length rescheduling, and the car-delete guard. Only the outbound Stripe API calls are mocked; webhook payloads are signed with Stripe's own test-header helper.
   - Locally, with no setup, the suite boots an embedded Postgres (PGlite) and applies every migration. It uses a single connection there, so concurrent requests are serialized.
   - In CI, `TEST_DATABASE_URL` points at a real Postgres 16 service, so the concurrency test exercises the row locks for real.
+- Booking event tests (`bookingEvents.test.ts`) check that each change records exactly one event with the right reason, that refused and repeated requests record none, and that a booking change and its event are one transaction: with the outbox broken by a trigger, a booking is not made, a cancellation does not happen, and Stripe's payment webhook gets a `500`, so Stripe sends it again.
+- Relay tests (`outboxRelay.test.ts`) run it against a fake delivery service: the `Idempotency-Key`, retries after a `503`, a refused connection or a timeout, the rest of a batch waiting during an outage, a refused event reported while the others go on, a lost answer resent and recognized, and two relays never sending the same event.
 - Frontend unit tests sit next to the code (`frontend/src/lib/*.test.ts`) and cover price estimates, date/money formatting and status labels.
 - `.github/workflows/ci.yml` runs on pushes and pull requests to `main`: backend unit tests, integration tests (Postgres service container) and build run in parallel, then frontend lint, tests and build run as a matrix. No secrets are needed.
 

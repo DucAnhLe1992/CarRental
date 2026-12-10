@@ -6,6 +6,7 @@
 - Backend: Express + TypeScript, domain services, transactional booking logic.
 - Database: PostgreSQL via Drizzle ORM.
 - Payments: Stripe Checkout for payment collection, Stripe webhooks for authoritative payment state changes.
+- Events: every booking change is recorded in a transactional outbox, and a relay publishes it to the webhook delivery service.
 
 ```mermaid
 flowchart LR
@@ -14,6 +15,8 @@ flowchart LR
   API -->|Create Checkout Session / Refund| ST[(Stripe API)]
   ST -->|Signed webhook events| API
   API -->|JSON + cookie auth| U
+  API -->|Booking events, from the outbox| WDS[Webhook delivery service]
+  WDS -->|Signed webhooks| R[Receivers]
 ```
 
 ## Component Responsibility Matrix
@@ -24,6 +27,7 @@ flowchart LR
 | Backend controllers | Input validation, auth checks, response shaping | Deep business invariants |
 | Backend services | Locking, overlap rules, idempotency semantics, Stripe orchestration | UI behavior |
 | Stripe webhooks | Payment completion/expiry events (authoritative signal) | User-facing session state |
+| Outbox relay | Sending recorded booking events to the delivery service, until each is accepted | Deciding what happened: the booking transaction records it |
 | Database | Durable source of booking/inventory state and dedupe records | External payment execution |
 
 ## High-Level Components
@@ -78,11 +82,12 @@ stateDiagram-v2
 
 | Trigger | From | To | Guard/Condition | Side Effects |
 |---|---|---|---|---|
-| POST /bookings | none | pending_payment | No overlap on confirmed/pending_payment bookings | Insert booking, create checkout session |
-| checkout.session.completed | pending_payment | confirmed | Valid signed webhook + event not processed before | Store payment intent id |
-| checkout.session.expired | pending_payment | cancelled | Valid signed webhook + event not processed before | Release reservation |
-| POST /bookings/:id/cancel | pending_payment | cancelled | Owner/admin and not already cancelled | Mark cancelled |
-| POST /bookings/:id/cancel | confirmed | cancelled | Owner/admin and not already cancelled | Mark cancelled, initiate refund |
+| POST /bookings | none | pending_payment | No overlap on confirmed/pending_payment bookings | Insert booking, create checkout session; event `booking.created` |
+| checkout.session.completed | pending_payment | confirmed | Valid signed webhook + event not processed before | Store payment intent id; `booking.confirmed` |
+| checkout.session.expired | pending_payment | cancelled | Valid signed webhook + event not processed before | Release reservation; `booking.cancelled` (`checkout_expired`) |
+| POST /bookings/:id/cancel | pending_payment | cancelled | Owner/admin and not already cancelled | Mark cancelled; `booking.cancelled` (`cancelled_by_customer` or `cancelled_by_admin`) |
+| POST /bookings/:id/cancel | confirmed | cancelled | Owner/admin and not already cancelled | Mark cancelled, initiate refund; `booking.cancelled` with `refundStatus: pending` |
+| PUT /bookings/:id | confirmed | confirmed | Same number of days, no overlap | New dates; `booking.rescheduled` with the previous ones |
 
 ## Concurrency and Consistency Strategy
 
@@ -151,6 +156,11 @@ sequenceDiagram
 - Store: stripe_events with unique stripe_event_id.
 - Duplicate deliveries are acknowledged with success but treated as no-op.
 
+4. Event publishing idempotency
+- Key: the outbox event's `event_id`, sent as the `Idempotency-Key` to the webhook delivery service.
+- A resend, after a lost answer or an expired claim, returns the delivery already stored
+  (`Idempotent-Replayed: true`), so a receiver gets one webhook per event.
+
 ## Idempotency Coverage Table
 
 | Layer | Scope | Key | Duplicate Result |
@@ -158,6 +168,67 @@ sequenceDiagram
 | Application | POST /bookings | userId + Idempotency-Key + request hash | Return cached 201 response |
 | Stripe API | Checkout/refund API call | Stripe idempotencyKey | Stripe reuses prior effect/result |
 | Webhook processing | Incoming Stripe event | stripe_event_id unique constraint | Return 200 and skip reprocessing |
+| Event publishing | POST /deliveries to the delivery service | outbox `event_id` as Idempotency-Key | The same delivery, marked as replayed |
+
+## Booking Events (Transactional Outbox)
+
+A booking change and the event that reports it must not disagree. Calling the delivery service
+from the request can't ensure that: after the commit, a crash or an outage loses the event;
+before it, a rollback leaves an event for a change that never happened. So the event is data, written in
+the same transaction as the change, and sent later.
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant A as API
+  participant D as DB
+  participant R as Outbox relay
+  participant W as Webhook delivery service
+
+  C->>A: POST /bookings/:id/cancel
+  A->>D: Begin tx, lock car, lock booking, set cancelled, insert outbox_events row
+  D-->>A: commit
+  A-->>C: 200
+  R->>D: Claim due events (FOR UPDATE SKIP LOCKED), lease 120 s
+  R->>W: POST /deliveries, Idempotency-Key = event_id
+  W-->>R: 202 { delivery_id }
+  R->>D: Mark sent, store delivery_id
+```
+
+Rules:
+
+- **One transaction.** `recordBookingEvent` runs inside the transaction that changes the booking,
+  after the statement that locks or changes its row. If either fails, both roll back; for a
+  Stripe event, that means a `500`, and Stripe sends it again.
+- **One event per change.** A transition that changes nothing records nothing: a repeated Stripe
+  event, a second cancel, an expiry of a session the booking no longer uses, a reschedule to the
+  same dates, a payment for a booking already cancelled.
+- **Ordered per booking.** Every change locks the booking row before writing its event, so one
+  booking's events get increasing ids (`sequence`) in the order they committed.
+- **The whole booking in every event,** as that transaction left it, with the car. No names or
+  emails.
+
+The relay (`services/outboxRelay.ts`) runs in the backend process, since Render's free plan has no
+background workers. Every 2 seconds it claims up to 10 due events in one statement (`UPDATE ...
+WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED)`, setting a 120-second lease), then sends each one
+outside any transaction. No transaction stays open during a request, which suits Neon's pooled
+connections. The answers:
+
+| Answer | Meaning | What the relay does |
+|---|---|---|
+| `202` with a `delivery_id` | Stored | Marks it sent. |
+| `5xx`, `408`, `429`, no connection, no answer within 90 s | The service is down, asleep, busy or restarting | Retries after 10 s, then 20 s, 40 s... up to an hour. The rest of the batch waits with it. |
+| `401`, `403`, `404`, a redirect, or a `2xx` without a `delivery_id` | The key or the address is wrong | Logs an error, retries on the same schedule. The rest of the batch waits. |
+| `409`, `413`, `422` | This event is refused | Logs an error, retries on the same schedule, and goes on with the others. |
+
+An event is never dropped. A relay that dies mid-send leaves its claim to expire, and the event is
+sent again with the same `Idempotency-Key`. Two relays never send the same event at once.
+Redirects are not followed, so the API key never goes to another address, and it is sent over
+`https` only (plain `http` to this machine). The delivery service may still deliver one booking's
+events out of order, as when one is retried; receivers use `sequence`.
+
+The server checks at startup that `outbox_events` exists, and refuses to start without it, so a
+deploy whose migration did not run fails, and the previous version keeps serving.
 
 ## Security Boundaries
 
@@ -184,6 +255,9 @@ Stripe webhook trust boundary:
   - Request hash and cached response for create-booking retries.
 - stripe_events
   - Processed event registry for webhook dedupe.
+- outbox_events
+  - Booking events awaiting or past delivery: type, payload, attempts, next attempt, sent time,
+    the delivery service's id and the last error (migration 0008).
 
 ## Operational Notes
 
