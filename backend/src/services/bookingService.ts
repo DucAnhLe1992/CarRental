@@ -6,6 +6,7 @@ import type { UserRole } from "../types/user.js";
 import { AppError } from "../utils/AppError.js";
 import { mapJoinedRowToBooking, mapRowToBooking } from "../utils/bookingMappers.js";
 import { bookingRequestHash, calculateTotalPrice, canTransition, countRentalDays, paidBookingAction } from "../utils/bookingRules.js";
+import { recordBookingEvent } from "./bookingEvents.js";
 import {
   createCheckoutSession,
   expireCheckoutSession,
@@ -24,6 +25,10 @@ import {
  *
  * Lock order everywhere is: car row (anchor) -> booking rows. Using one order
  * in create, modify and cancel prevents deadlocks between them.
+ *
+ * Every change of a booking's status or dates records its event (bookingEvents.ts) in
+ * the same transaction, after the statement that locks or changes the booking row. So
+ * the events of one booking get increasing outbox ids in the order they committed.
  */
 
 const HOLD_MINUTES = 60;
@@ -169,6 +174,7 @@ export async function confirmPaidBooking(
       .update(bookingsTable)
       .set({ status: "confirmed", stripePaymentIntentId: paymentIntentId })
       .where(eq(bookingsTable.id, bookingId));
+    await recordBookingEvent(tx, bookingId, { type: "booking.confirmed" });
     return null;
   }
 
@@ -177,6 +183,10 @@ export async function confirmPaidBooking(
       .update(bookingsTable)
       .set({ status: "cancelled", stripePaymentIntentId: paymentIntentId, refundStatus: "pending" })
       .where(eq(bookingsTable.id, bookingId));
+    // A booking that was already cancelled reported it then; only a pending one is cancelled now.
+    if (booking.status === "pending_payment") {
+      await recordBookingEvent(tx, bookingId, { type: "booking.cancelled", reason: "dates_taken" });
+    }
     return { refund: { bookingId, paymentIntentId } };
   }
 
@@ -209,6 +219,7 @@ export async function createBooking(
         holdExpiresAt: hold,
       })
       .returning();
+    await recordBookingEvent(tx, row.id, { type: "booking.created" });
 
     return { booking: mapRowToBooking(row), label: carLabel(car), holdExpiresAt: hold };
   });
@@ -228,10 +239,16 @@ export async function createBooking(
     });
   } catch (err) {
     console.error(`[Checkout] Failed to create session for booking ${booking.id}:`, err);
-    await db
-      .update(bookingsTable)
-      .set({ status: "cancelled" })
-      .where(and(eq(bookingsTable.id, booking.id), eq(bookingsTable.status, "pending_payment")));
+    await db.transaction(async (tx) => {
+      const cancelled = await tx
+        .update(bookingsTable)
+        .set({ status: "cancelled" })
+        .where(and(eq(bookingsTable.id, booking.id), eq(bookingsTable.status, "pending_payment")))
+        .returning({ id: bookingsTable.id });
+      if (cancelled.length > 0) {
+        await recordBookingEvent(tx, booking.id, { type: "booking.cancelled", reason: "checkout_failed" });
+      }
+    });
     throw new AppError(502, "We couldn't start the payment. Please try again in a moment.");
   }
 
@@ -452,6 +469,10 @@ export async function cancelBooking(
       .update(bookingsTable)
       .set({ status: "cancelled", ...(needsRefund ? { refundStatus: "pending" as const } : {}) })
       .where(eq(bookingsTable.id, id));
+    await recordBookingEvent(tx, id, {
+      type: "booking.cancelled",
+      reason: requesterRole === "admin" ? "cancelled_by_admin" : "cancelled_by_customer",
+    });
 
     if (needsRefund && booking.stripePaymentIntentId) {
       return { action: "refund", paymentIntentId: booking.stripePaymentIntentId };
@@ -507,6 +528,12 @@ export async function modifyBooking(
       .update(bookingsTable)
       .set({ startDate, endDate })
       .where(eq(bookingsTable.id, bookingId));
+    if (startDate !== booking.startDate || endDate !== booking.endDate) {
+      await recordBookingEvent(tx, bookingId, {
+        type: "booking.rescheduled",
+        previous: { startDate: booking.startDate, endDate: booking.endDate },
+      });
+    }
   });
 
   return getBookingById(bookingId, requesterId, requesterRole);

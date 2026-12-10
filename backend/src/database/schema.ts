@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  bigserial,
   boolean,
   check,
   date,
@@ -12,6 +13,7 @@ import {
   text,
   timestamp,
   uniqueIndex,
+  uuid,
   varchar,
 } from "drizzle-orm/pg-core";
 
@@ -112,3 +114,43 @@ export const stripeEventsTable = pgTable("stripe_events", {
 
 export type InsertStripeEvent = typeof stripeEventsTable.$inferInsert;
 export type SelectStripeEvent = typeof stripeEventsTable.$inferSelect;
+
+export type BookingEventType = "booking.created" | "booking.confirmed" | "booking.cancelled" | "booking.rescheduled";
+
+/**
+ * The transactional outbox. A booking change and its event row are written in one
+ * transaction, so an event exists exactly when the change committed. The relay
+ * (services/outboxRelay.ts) sends each row to the webhook delivery service.
+ * Times are timestamptz and compared in SQL, so the server's time zone never matters.
+ */
+export const outboxEventsTable = pgTable(
+  "outbox_events",
+  {
+    // Also the event's sequence number: a booking's events get increasing ids in the
+    // order they committed, because each change locks the booking row first.
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    // Sent as the Idempotency-Key, so a resend returns the same delivery.
+    eventId: uuid("event_id").notNull().defaultRandom().unique(),
+    eventType: varchar("event_type", { length: 100 }).$type<BookingEventType>().notNull(),
+    bookingId: integer("booking_id")
+      .notNull()
+      .references(() => bookingsTable.id),
+    payload: jsonb("payload").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).defaultNow().notNull(),
+    sentAt: timestamp("sent_at", { withTimezone: true }),
+    // The delivery service's id for the stored event, once it accepted it.
+    deliveryId: uuid("delivery_id"),
+    lastError: text("last_error"),
+  },
+  (t) => [
+    check("outbox_events_attempts_check", sql`${t.attempts} >= 0`),
+    // What the relay asks for: unsent events that are due.
+    index("outbox_events_due_idx").on(t.nextAttemptAt).where(sql`${t.sentAt} IS NULL`),
+    index("outbox_events_booking_id_idx").on(t.bookingId),
+  ]
+);
+
+export type InsertOutboxEvent = typeof outboxEventsTable.$inferInsert;
+export type SelectOutboxEvent = typeof outboxEventsTable.$inferSelect;
