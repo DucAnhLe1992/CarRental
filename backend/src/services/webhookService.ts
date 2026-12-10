@@ -3,6 +3,7 @@ import { and, eq, ne } from "drizzle-orm";
 import { db } from "../database/db.js";
 import { bookingsTable, stripeEventsTable } from "../database/schema.js";
 import { parsePositiveInt } from "../utils/bookingRules.js";
+import { recordBookingEvent } from "./bookingEvents.js";
 import { confirmPaidBooking, issueRefund } from "./bookingService.js";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -24,13 +25,17 @@ async function markPaid(tx: Tx, session: Stripe.Checkout.Session): Promise<Follo
   return confirmPaidBooking(tx, bookingId, paymentIntentId);
 }
 
-async function releaseHold(tx: Tx, session: Stripe.Checkout.Session): Promise<void> {
+async function releaseHold(
+  tx: Tx,
+  session: Stripe.Checkout.Session,
+  reason: "checkout_expired" | "payment_failed"
+): Promise<void> {
   const bookingId = bookingIdFromSession(session);
   if (!bookingId) return;
 
   // Only the session currently attached to the booking may release it; an old
   // session expiring after "Complete payment" created a new one must not.
-  await tx
+  const released = await tx
     .update(bookingsTable)
     .set({ status: "cancelled" })
     .where(
@@ -39,7 +44,11 @@ async function releaseHold(tx: Tx, session: Stripe.Checkout.Session): Promise<vo
         eq(bookingsTable.status, "pending_payment"),
         eq(bookingsTable.stripeCheckoutSessionId, session.id)
       )
-    );
+    )
+    .returning({ id: bookingsTable.id });
+  if (released.length > 0) {
+    await recordBookingEvent(tx, bookingId, { type: "booking.cancelled", reason });
+  }
 }
 
 async function applyEvent(tx: Tx, event: Stripe.Event): Promise<FollowUp> {
@@ -53,8 +62,11 @@ async function applyEvent(tx: Tx, event: Stripe.Event): Promise<FollowUp> {
       return markPaid(tx, event.data.object);
 
     case "checkout.session.expired":
+      await releaseHold(tx, event.data.object, "checkout_expired");
+      return null;
+
     case "checkout.session.async_payment_failed":
-      await releaseHold(tx, event.data.object);
+      await releaseHold(tx, event.data.object, "payment_failed");
       return null;
 
     case "payment_intent.payment_failed":

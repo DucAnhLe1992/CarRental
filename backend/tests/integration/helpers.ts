@@ -1,9 +1,10 @@
 import request from "supertest";
 import type TestAgent from "supertest/lib/agent.js";
-import { sql } from "drizzle-orm";
+import { asc, sql } from "drizzle-orm";
 import Stripe from "stripe";
 import app from "../../src/app.js";
 import { db } from "../../src/database/db.js";
+import { outboxEventsTable } from "../../src/database/schema.js";
 
 export type Agent = InstanceType<typeof TestAgent>;
 
@@ -11,7 +12,7 @@ let userCounter = 0;
 
 export async function resetDatabase(): Promise<void> {
   await db.execute(
-    sql`TRUNCATE TABLE stripe_events, booking_idempotency, bookings, cars, users RESTART IDENTITY CASCADE`
+    sql`TRUNCATE TABLE outbox_events, stripe_events, booking_idempotency, bookings, cars, users RESTART IDENTITY CASCADE`
   );
 }
 
@@ -86,4 +87,26 @@ export function checkoutCompletedEvent(eventId: string, sessionId: string, booki
       },
     },
   };
+}
+
+export function checkoutExpiredEvent(eventId: string, sessionId: string, bookingId: number) {
+  return {
+    id: eventId,
+    object: "event",
+    type: "checkout.session.expired",
+    data: {
+      object: {
+        id: sessionId,
+        object: "checkout.session",
+        client_reference_id: String(bookingId),
+        metadata: { bookingId: String(bookingId) },
+        payment_status: "unpaid",
+        payment_intent: null,
+      },
+    },
+  };
+}
+
+export function outboxEvents() {
+  return db.select().from(outboxEventsTable).orderBy(asc(outboxEventsTable.id));
 }

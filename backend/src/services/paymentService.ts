@@ -1,6 +1,6 @@
 import type Stripe from "stripe";
 import { stripe } from "../lib/stripe.js";
-import { toStripeAmount } from "../utils/bookingRules.js";
+import { CURRENCY, toStripeAmount } from "../utils/bookingRules.js";
 
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN ?? "http://localhost:5173";
 
@@ -25,7 +25,7 @@ export async function createCheckoutSession(input: CheckoutRequest): Promise<Str
       line_items: [
         {
           price_data: {
-            currency: "usd",
+            currency: CURRENCY,
             product_data: {
               name: `${input.carLabel} rental`,
               description: `${input.startDate} to ${input.endDate}`,

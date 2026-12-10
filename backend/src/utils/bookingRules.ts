@@ -46,6 +46,9 @@ export function toStripeAmount(totalPrice: string): number {
   return Math.round(Number(totalPrice) * 100);
 }
 
+// The currency every booking is priced and charged in.
+export const CURRENCY = "usd";
+
 const ALLOWED_TRANSITIONS: Record<BookingStatus, readonly BookingStatus[]> = {
   pending_payment: ["confirmed", "cancelled"],
   confirmed: ["cancelled"],
